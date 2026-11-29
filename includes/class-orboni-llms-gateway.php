@@ -149,7 +149,7 @@ class Orboni_LLMS_Gateway extends LLMS_Payment_Gateway
         $existing = (string) Orboni_LLMS_Orders::meta($order_id, Orboni_LLMS_Orders::META_SESSION);
         $session = $existing !== '' ? $api->get_session($existing) : null;
         if (is_array($session) && self::money_moving($session)) {
-            Orboni_LLMS_Orders::apply_locked($order_id, $session);
+            Orboni_LLMS_Orders::sync($order_id, $existing);
             $order = Orboni_LLMS_Orders::get($order_id);
             if ($order && $order->get('status') === 'llms-completed') {
                 return $this->complete_transaction($order);
@@ -221,10 +221,14 @@ class Orboni_LLMS_Gateway extends LLMS_Payment_Gateway
                 $type.': '.$session->get_error_message()
             ));
 
-            // Below the least Orboni takes: under a network's minimum, or worth under $1 in another currency.
-            $param = is_array($session->get_error_data()) ? (string) (($session->get_error_data())['param'] ?? '') : '';
-            if ($type === 'amount_too_small' || ($type === 'invalid_request_error' && $param === 'amount')) {
+            // Under the minimum of every network it could be paid on.
+            if ($type === 'amount_too_small') {
                 return new WP_Error('orboni_minimum', __('This order is below the minimum amount for a crypto payment.', 'orboni-for-lifterlms'));
+            }
+            // Outside Orboni's own limits, at either end.
+            $param = is_array($session->get_error_data()) ? (string) (($session->get_error_data())['param'] ?? '') : '';
+            if ($type === 'invalid_request_error' && $param === 'amount') {
+                return new WP_Error('orboni_amount', __('This amount is too small or too large for a crypto payment.', 'orboni-for-lifterlms'));
             }
 
             return new WP_Error('orboni_unavailable', self::unavailable());
@@ -240,8 +244,16 @@ class Orboni_LLMS_Gateway extends LLMS_Payment_Gateway
         $known[] = $session['id'];
         $expires = (int) ($session['expires_at'] ?? 0) ?: time() + HOUR_IN_SECONDS;
 
-        Orboni_LLMS_Orders::set_meta($order_id, Orboni_LLMS_Orders::META_SESSION, $session['id']);
+        // Saved before the student sees the page: a payment on a page the order
+        // does not know would be nobody's. The same page comes back on the next try.
         Orboni_LLMS_Orders::set_meta($order_id, Orboni_LLMS_Orders::META_SESSIONS, array_values(array_unique($known)));
+        wp_cache_delete($order_id, 'post_meta');
+        if (! in_array($session['id'], Orboni_LLMS_Orders::sessions($order_id), true)) {
+            Orboni_LLMS_Log::error(sprintf('Order %d: session %s was not saved with the order.', $order_id, $session['id']));
+
+            return new WP_Error('orboni_unavailable', self::unavailable());
+        }
+        Orboni_LLMS_Orders::set_meta($order_id, Orboni_LLMS_Orders::META_SESSION, $session['id']);
         Orboni_LLMS_Orders::set_meta($order_id, Orboni_LLMS_Orders::META_AMOUNT, $priced);
         Orboni_LLMS_Orders::set_meta($order_id, Orboni_LLMS_Orders::META_ATTEMPT, $attempt);
         Orboni_LLMS_Orders::set_meta($order_id, Orboni_LLMS_Orders::META_EXPIRES, $expires);

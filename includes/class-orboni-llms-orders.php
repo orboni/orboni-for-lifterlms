@@ -15,10 +15,16 @@ defined('ABSPATH') || exit;
  *   for the merchant's review (held) → the order stays Pending, with a note;
  * - expired with nothing paid → a note; the order stays Pending, and the
  *   student pays it again from the course's checkout, which takes it up;
- * - money that paid it left the chain (`payment_reversed`) → its transaction
- *   Failed, so LifterLMS fails the order and takes the enrolment away; paid
- *   in full again → the transaction Succeeded, and the order is completed
- *   again. Nothing else takes a paid order back.
+ * - money that paid it left the chain → its transaction Failed, so LifterLMS
+ *   fails the order and takes the enrolment away: the webhook says it
+ *   (`payment_reversed`), and so does the session (`review_reason`), in case
+ *   that was lost. Paid in full again → the transaction Succeeded, and the
+ *   order is completed again. Nothing else takes a paid order back.
+ *
+ * LifterLMS completes an order and enrols its student in steps, each only on
+ * a change of status, and any of them can fail. {@see META_STEP} keeps how
+ * far the order got, so a later call does what is left and reads it back,
+ * and an order that got there is left to the site's admins.
  *
  * The notes are the order's, for the site's admins; the student hears only
  * LifterLMS's own emails.
@@ -38,8 +44,11 @@ class Orboni_LLMS_Orders
 
     public const META_EXPIRES = '_orboni_expires_at';
 
-    /** What was last applied, "id:status:payment_status": the same state twice adds no second note. */
+    /** What was last applied, by page: "status:payment_status". The same state twice adds no second note. */
     public const META_STATE = '_orboni_state';
+
+    /** How far its payment got: PAYING, PAID, REVERSING or REVERSED_STEP. */
+    public const META_STEP = '_orboni_step';
 
     /** The webhook events already taken, so a retry or a replay adds nothing twice. */
     public const META_EVENTS = '_orboni_events';
@@ -53,6 +62,14 @@ class Orboni_LLMS_Orders
 
     public const EXTRA = 'checkout.session.extra_received';
 
+    private const PAYING = 'paying';
+
+    private const PAID = 'paid';
+
+    private const REVERSING = 'reversing';
+
+    private const REVERSED_STEP = 'reversed';
+
     /** The scheduled read-back (WP-Cron). */
     public const CHECK_HOOK = 'orboni_lifterlms_check_order';
 
@@ -61,8 +78,16 @@ class Orboni_LLMS_Orders
 
     private const CHECK_AFTER_EXPIRY = [2, 30, 65];
 
-    /** Seconds a lock left by a request that died is waited out. */
-    private const LOCK_SECONDS = 60;
+    /** Minutes after it is paid or taken back: its money may leave the chain, or come back. */
+    private const CHECK_AFTER_PAID = [60, 360, 720, 1440, 2160, 2880];
+
+    /** Minutes, at least, to the next read-back when one could not be done, and the days after the page's end they go on for. */
+    private const CHECK_AGAIN = 15;
+
+    private const CHECK_AGAIN_DAYS = 3;
+
+    /** The order's newest pages read by a check: a student may have paid an older one. */
+    private const PAGES_READ = 10;
 
     /** Orboni's network keys as people write them; a network added later reads as its key. */
     private const CHAIN_NAMES = [
@@ -130,45 +155,64 @@ class Orboni_LLMS_Orders
     }
 
     /**
-     * {@see apply()} with the order loaded fresh under a lock: the webhook
-     * and the student's return can land in the same second.
+     * One of the order's sessions read back and applied, with the order to
+     * itself: the webhook, the student's return and a check can land in the
+     * same second, and a session read before the lock could be older than
+     * what another request has applied. A step that fails is logged, and a
+     * later call goes on from it; the event is taken only after them all.
      *
-     * @param  array<string, mixed>  $session
-     * @return bool|null true applied, false an event already taken, null the order is busy
+     * @return array{0: string, 1: array<string, mixed>|null} `applied`,
+     *                                                        `duplicate` (an event already taken) or `none` (no such order); or, to
+     *                                                        be tried again, `busy`, `unavailable` (Orboni did not answer) or
+     *                                                        `failed`. Then the session, when it was read.
      */
-    public static function apply_locked($order_id, array $session, $event = '', $event_id = '')
+    public static function sync($order_id, $session_id, $event = '', $event_id = '')
     {
         $order_id = (int) $order_id;
         $lock = 'orboni_lifterlms_lock_'.$order_id;
-        // add_option() inserts or fails: one request at a time holds it.
-        if (! add_option($lock, time(), '', false)) {
-            if ((int) get_option($lock) > time() - self::LOCK_SECONDS) {
-                return null;
-            }
-            update_option($lock, time(), false);
+        if (! Orboni_LLMS_Lock::take($lock)) {
+            self::check_again($order_id);
+
+            return ['busy', null];
         }
 
+        $session = null;
         try {
             $order = self::get($order_id);
             if (! $order) {
-                return false;
+                return ['none', null];
             }
 
+            $taken = self::meta($order_id, self::META_EVENTS);
+            $taken = is_array($taken) ? $taken : [];
+            if ($event_id !== '' && in_array($event_id, $taken, true)) {
+                return ['duplicate', null];
+            }
+
+            $read = (new Orboni_LLMS_Api(Orboni_LLMS_Settings::secret_key()))->get_session($session_id);
+            if (is_wp_error($read)) {
+                Orboni_LLMS_Log::error(sprintf('Order %d: could not read session %s: %s', $order_id, $session_id, $read->get_error_message()));
+                self::check_again($order_id);
+
+                return ['unavailable', null];
+            }
+            $session = $read;
+
+            self::apply($order, $session, $event);
+
             if ($event_id !== '') {
-                $taken = self::meta($order_id, self::META_EVENTS);
-                $taken = is_array($taken) ? $taken : [];
-                if (in_array($event_id, $taken, true)) {
-                    return false;
-                }
                 $taken[] = $event_id;
                 self::set_meta($order_id, self::META_EVENTS, array_slice($taken, -self::EVENTS_KEPT));
             }
 
-            self::apply($order, $session, $event);
+            return ['applied', $session];
+        } catch (Throwable $e) {
+            Orboni_LLMS_Log::error(sprintf('Order %d, session %s: %s Tried again later.', $order_id, $session_id, $e->getMessage()));
+            self::check_again($order_id);
 
-            return true;
+            return ['failed', $session];
         } finally {
-            delete_option($lock);
+            Orboni_LLMS_Lock::release($lock);
         }
     }
 
@@ -178,7 +222,6 @@ class Orboni_LLMS_Orders
      */
     public static function schedule($order_id, $expires_at)
     {
-        $order_id = (int) $order_id;
         $times = [];
         foreach (self::CHECK_AFTER_CREATED as $minutes) {
             $times[] = time() + $minutes * MINUTE_IN_SECONDS;
@@ -186,35 +229,85 @@ class Orboni_LLMS_Orders
         foreach (self::CHECK_AFTER_EXPIRY as $minutes) {
             $times[] = (int) $expires_at + $minutes * MINUTE_IN_SECONDS;
         }
+        self::schedule_at((int) $order_id, $times);
+    }
 
+    /** @param  list<int>  $times */
+    private static function schedule_at($order_id, array $times)
+    {
         wp_clear_scheduled_hook(self::CHECK_HOOK, [$order_id]);
         foreach (array_unique($times) as $time) {
             wp_schedule_single_event($time, self::CHECK_HOOK, [$order_id]);
         }
     }
 
-    /** A scheduled read-back. */
+    /** Another read-back soon, after one that could not be done; further apart the longer ago the page ended. */
+    private static function check_again($order_id)
+    {
+        $past = time() - (int) self::meta($order_id, self::META_EXPIRES);
+        $at = time() + (int) max(self::CHECK_AGAIN * MINUTE_IN_SECONDS, $past / 4);
+        $next = wp_next_scheduled(self::CHECK_HOOK, [$order_id]);
+        if (($next === false || $next > $at) && $past < self::CHECK_AGAIN_DAYS * DAY_IN_SECONDS) {
+            wp_schedule_single_event($at, self::CHECK_HOOK, [$order_id]);
+        }
+    }
+
+    /** A scheduled read-back: every page of the order, the oldest first. */
     public static function check($order_id)
     {
-        $order = self::get((int) $order_id);
-        $secret = Orboni_LLMS_Settings::secret_key();
-        if (! $order || $secret === '' || $order->get('status') === 'llms-completed') {
+        $order_id = (int) $order_id;
+        if (! self::get($order_id) || Orboni_LLMS_Settings::secret_key() === '') {
             return;
         }
 
-        $id = (string) self::meta($order_id, self::META_SESSION);
-        if ($id === '') {
-            return;
+        foreach (array_slice(self::sessions($order_id), -self::PAGES_READ) as $id) {
+            self::sync($order_id, $id);
+        }
+    }
+
+    /** Paid or taken back, with a step LifterLMS has not done yet. */
+    public static function unfinished($order_id)
+    {
+        return in_array((string) self::meta($order_id, self::META_STEP), [self::PAYING, self::REVERSING], true);
+    }
+
+    /** @return array<string, string> by page */
+    private static function states($order_id)
+    {
+        $kept = self::meta($order_id, self::META_STATE);
+        if (is_array($kept)) {
+            return $kept;
+        }
+        // Kept before 1.0.2: "id:status:payment_status" of the page read last.
+        $parts = explode(':', (string) $kept);
+
+        return count($parts) === 3 ? [$parts[0] => $parts[1].':'.$parts[2]] : [];
+    }
+
+    /** @param  array<string, mixed>  $session */
+    private static function state(array $session)
+    {
+        return ($session['status'] ?? '').':'.($session['payment_status'] ?? '');
+    }
+
+    /** @param  array<string, mixed>  $session */
+    private static function set_state($order_id, array $session)
+    {
+        $states = self::states($order_id);
+        $states[(string) $session['id']] = self::state($session);
+        self::set_meta($order_id, self::META_STATE, $states);
+    }
+
+    /** Money arrived, or is on its way, on one of the order's pages. */
+    public static function waiting($order_id)
+    {
+        foreach (self::states($order_id) as $state) {
+            if (in_array(explode(':', $state)[1] ?? '', ['processing', 'partially_paid', 'held', 'paid'], true)) {
+                return true;
+            }
         }
 
-        $session = (new Orboni_LLMS_Api($secret))->get_session($id);
-        if (is_wp_error($session)) {
-            Orboni_LLMS_Log::error(sprintf('Order %d: scheduled check could not read session %s: %s', $order_id, $id, $session->get_error_message()));
-
-            return;
-        }
-
-        self::apply_locked($order_id, $session);
+        return false;
     }
 
     /**
@@ -246,10 +339,13 @@ class Orboni_LLMS_Orders
     public static function transaction($order)
     {
         $sessions = self::sessions((int) $order->get('id'));
-        $found = $order->get_transactions(['per_page' => 50, 'status' => 'any', 'no_found_rows' => true]);
+        $found = $order->get_transactions(['per_page' => 50, 'status' => 'any', 'orderby' => 'ID', 'no_found_rows' => true]);
         foreach ((array) ($found['transactions'] ?? []) as $txn) {
             if ($txn instanceof LLMS_Transaction && $txn->get('payment_gateway') === Orboni_LLMS_Settings::ID && in_array((string) $txn->get('gateway_transaction_id'), $sessions, true)) {
-                return $txn;
+                $txn_id = (int) $txn->get('id');
+                clean_post_cache($txn_id);
+
+                return new LLMS_Transaction($txn_id);
             }
         }
 
@@ -271,46 +367,80 @@ class Orboni_LLMS_Orders
             return;
         }
 
-        $status = (string) ($session['status'] ?? '');
         $payment = (string) ($session['payment_status'] ?? '');
-        $state = $id.':'.$status.':'.$payment;
-        $paid_here = $status === 'complete' && $payment === 'paid';
+        $state = self::state($session);
+        $paid_here = $state === 'complete:paid';
 
         $txn = self::transaction($order);
         if ($txn) {
-            self::after_paid($order, $txn, $session, $event, $paid_here, $state);
+            self::follow($order, $txn, $session, $event);
 
             return;
         }
 
-        if ((string) self::meta($order_id, self::META_STATE) === $state) {
+        if ((self::states($order_id)[$id] ?? '') === $state) {
             return;
         }
-        self::set_meta($order_id, self::META_STATE, $state);
 
         $order_status = (string) $order->get('status');
         if ($order_status !== 'llms-pending') {
             // Completed another way, cancelled or failed in the admin, or trashed: not
             // changed by itself. Money that arrives anyway is said.
             if ($paid_here || in_array($payment, ['processing', 'partially_paid', 'held'], true)) {
-                self::note($order, sprintf(
-                    /* translators: 1: Orboni session id, 2: the amount received, with its currency, 3: the order's status, e.g. "Cancelled" */
-                    __('A payment arrived on Orboni session %1$s (%2$s received) for this order, which is %3$s. It was left as it is: send the money back from your wallet, or record the payment by hand.', 'orboni-for-lifterlms'),
-                    $id,
-                    self::money($session, 'amount_received'),
-                    function_exists('llms_get_order_status_name') ? llms_get_order_status_name($order_status) : $order_status
-                ));
-                Orboni_LLMS_Log::error(sprintf('Order %d: paid on session %s while %s.', $order_id, $id, $order_status));
+                self::left_alone($order, $session);
             }
+        } elseif ($paid_here) {
+            if (! self::complete($order, $session)) {
+                return;
+            }
+        } else {
+            self::note_unpaid($order, $session);
+        }
+
+        self::set_state($order_id, $session);
+    }
+
+    /**
+     * Money arrived for an order that is not waiting for it.
+     *
+     * @param  LLMS_Order  $order
+     * @param  array<string, mixed>  $session
+     */
+    private static function left_alone($order, array $session)
+    {
+        $order_status = (string) $order->get('status');
+        if (in_array($order_status, ['llms-completed', 'llms-active'], true)) {
+            // Completed by hand, as an admin does who has seen this money, or paid another way.
+            self::note($order, sprintf(
+                /* translators: 1: Orboni session id, 2: the amount received, with its currency */
+                __('A payment arrived on Orboni session %1$s (%2$s received) for this order, which was completed by hand or paid another way before this payment was recorded. Check whether the student also paid another way before sending anything back.', 'orboni-for-lifterlms'),
+                (string) $session['id'],
+                self::money($session, 'amount_received')
+            ));
 
             return;
         }
 
-        if ($paid_here) {
-            self::complete($order, $session);
+        self::note($order, sprintf(
+            /* translators: 1: Orboni session id, 2: the amount received, with its currency, 3: the order's status, e.g. "Cancelled" */
+            __('A payment arrived on Orboni session %1$s (%2$s received) for this order, which is %3$s. It was left as it is: send the money back from your wallet, or record the payment by hand.', 'orboni-for-lifterlms'),
+            (string) $session['id'],
+            self::money($session, 'amount_received'),
+            function_exists('llms_get_order_status_name') ? llms_get_order_status_name($order_status) : $order_status
+        ));
+        Orboni_LLMS_Log::error(sprintf('Order %d: paid on session %s while %s.', $order->get('id'), $session['id'], $order_status));
+    }
 
-            return;
-        }
+    /**
+     * The line for a session that has not paid the order.
+     *
+     * @param  LLMS_Order  $order
+     * @param  array<string, mixed>  $session
+     */
+    private static function note_unpaid($order, array $session)
+    {
+        $status = (string) ($session['status'] ?? '');
+        $payment = (string) ($session['payment_status'] ?? '');
 
         switch ($payment) {
             case 'processing':
@@ -345,21 +475,25 @@ class Orboni_LLMS_Orders
                 return;
         }
 
-        if ($status === 'expired' && $payment === 'unpaid' && (string) self::meta($order_id, self::META_SESSION) === $id) {
+        if ($status === 'expired' && $payment === 'unpaid' && (string) self::meta($order->get('id'), self::META_SESSION) === (string) $session['id']) {
             self::note($order, __('The Orboni payment page expired with nothing paid. The order stays Pending: the student can pay it again from the course\'s checkout.', 'orboni-for-lifterlms'));
         }
     }
 
     /**
-     * Paid in full: a succeeded transaction, as LifterLMS's own gateways
-     * record one. LifterLMS then completes the order, enrols the student and
-     * sends its receipt.
+     * Paid in full: a transaction, as LifterLMS's own gateways record one,
+     * but Pending until it is all saved, and only then Succeeded.
      *
      * @param  LLMS_Order  $order
      * @param  array<string, mixed>  $session
+     * @return bool false when the state is kept already
+     *
+     * @throws RuntimeException when LifterLMS did not do a step
      */
     private static function complete($order, array $session)
     {
+        $order_id = (int) $order->get('id');
+        $id = (string) $session['id'];
         $currency = strtoupper((string) $order->get('currency'));
         $total = (float) $order->get_initial_price([], 'float');
         $asked = (int) ($session['amount_total'] ?? 0);
@@ -374,13 +508,12 @@ class Orboni_LLMS_Orders
                 Orboni_LLMS_Settings::format_minor($asked, $asked_in),
                 Orboni_LLMS_Settings::format_minor($due, $currency)
             ));
-            Orboni_LLMS_Log::error(sprintf('Order %d: session %s paid %d %s, the order totals %d %s.', $order->get('id'), $session['id'], $asked, $asked_in, $due, $currency));
+            Orboni_LLMS_Log::error(sprintf('Order %d: session %s paid %d %s, the order totals %d %s.', $order_id, $id, $asked, $asked_in, $due, $currency));
 
-            return;
+            return true;
         }
 
         $payment = is_array($session['payment'] ?? null) ? $session['payment'] : [];
-        self::note($order, self::paid_note($session));
         $order->record_transaction([
             'amount' => $total,
             'source_description' => isset($payment['coin']) ? sprintf(
@@ -389,45 +522,233 @@ class Orboni_LLMS_Orders
                 (string) $payment['coin'],
                 self::chain($payment)
             ) : __('Crypto', 'orboni-for-lifterlms'),
-            'transaction_id' => (string) $session['id'],
-            'status' => 'llms-txn-succeeded',
+            'transaction_id' => $id,
+            'status' => 'llms-txn-pending',
             'payment_gateway' => Orboni_LLMS_Settings::ID,
             'payment_type' => 'single',
         ]);
-        Orboni_LLMS_Log::info(sprintf('Order %d: paid by session %s.', $order->get('id'), $session['id']));
+        $txn = self::transaction(self::get($order_id));
+        if (! $txn || (string) $txn->get('gateway_transaction_id') !== $id) {
+            throw new RuntimeException('LifterLMS did not record the transaction.');
+        }
+
+        self::note($order, self::paid_note($session));
+        self::reach($order_id, self::PAYING);
+        self::grant($order_id, $txn, $session);
+
+        return false;
     }
 
     /**
+     * What is left of a paid order: the transaction Succeeded, on which
+     * LifterLMS completes the order and enrols the student, then whichever
+     * of these it did not do.
+     *
+     * @param  LLMS_Transaction  $txn
+     * @param  array<string, mixed>  $session
+     *
+     * @throws RuntimeException when one of them is still not done
+     */
+    private static function grant($order_id, $txn, array $session)
+    {
+        if ((string) $txn->get('status') !== 'llms-txn-succeeded') {
+            $txn->set('status', 'llms-txn-succeeded');
+        }
+        $order = self::get($order_id);
+        if ((string) $order->get('status') !== 'llms-completed') {
+            $order->set('status', 'llms-completed');
+            $order = self::get($order_id);
+        }
+        if ((string) $order->get('status') === 'llms-completed' && self::to_enrol($order)) {
+            $order->start_access();
+            llms_enroll_student((int) $order->get('user_id'), (int) $order->get('product_id'), 'order_'.$order_id);
+        }
+
+        $order = self::get($order_id);
+        $txn = self::transaction($order);
+        if (! $txn || (string) $txn->get('status') !== 'llms-txn-succeeded' || (string) $order->get('status') !== 'llms-completed' || self::to_enrol($order)) {
+            throw new RuntimeException('LifterLMS did not complete the paid order.');
+        }
+
+        self::settle($order_id, self::PAID, $session);
+        Orboni_LLMS_Log::info(sprintf('Order %d: paid by session %s.', $order_id, $session['id']));
+    }
+
+    /**
+     * What is left of taking a paid order back: the transaction Failed, on
+     * which LifterLMS fails the order and ends the enrolment this order
+     * gave, then whichever of these it did not do.
+     *
+     * @param  LLMS_Transaction  $txn
+     * @param  array<string, mixed>  $session
+     *
+     * @throws RuntimeException when one of them is still not done
+     */
+    private static function take_back($order_id, $txn, array $session)
+    {
+        if ((string) $txn->get('status') !== 'llms-txn-failed') {
+            $txn->set('status', 'llms-txn-failed');
+        }
+        $order = self::get($order_id);
+        if ((string) $order->get('status') === 'llms-completed') {
+            $order->set('status', 'llms-failed');
+            $order = self::get($order_id);
+        }
+        if (self::to_unenrol($order)) {
+            llms_unenroll_student((int) $order->get('user_id'), (int) $order->get('product_id'), 'expired', 'order_'.$order_id);
+        }
+
+        $order = self::get($order_id);
+        $txn = self::transaction($order);
+        if (! $txn || (string) $txn->get('status') !== 'llms-txn-failed' || (string) $order->get('status') === 'llms-completed' || self::to_unenrol($order)) {
+            throw new RuntimeException('LifterLMS did not take the reversed order back.');
+        }
+
+        self::settle($order_id, self::REVERSED_STEP, $session);
+    }
+
+    /** Whether its student is still to be enrolled. @param  LLMS_Order  $order */
+    private static function to_enrol($order)
+    {
+        $product_id = (int) $order->get('product_id');
+        $user_id = (int) $order->get('user_id');
+
+        return in_array(get_post_type($product_id), llms_get_enrollable_post_types(), true)
+            && get_userdata($user_id) !== false
+            // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- LifterLMS's own, asked as it asks it.
+            && apply_filters('lifterlms_enroll_student_on_order_complete', true, $order)
+            && (new LLMS_Student($user_id))->get_enrollment_status($product_id, false) !== 'enrolled';
+    }
+
+    /** Whether its student still has the enrolment this order gave. @param  LLMS_Order  $order */
+    private static function to_unenrol($order)
+    {
+        $product_id = (int) $order->get('product_id');
+        $student = new LLMS_Student((int) $order->get('user_id'));
+
+        // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- LifterLMS's own, asked as it asks it.
+        return apply_filters('llms_unenroll_on_error_order', true, $order)
+            && $student->get_enrollment_status($product_id, false) === 'enrolled'
+            && $student->get_enrollment_trigger($product_id) === 'order_'.(int) $order->get('id');
+    }
+
+    /** @throws RuntimeException when it was not saved */
+    private static function reach($order_id, $step)
+    {
+        self::set_meta($order_id, self::META_STEP, $step);
+        wp_cache_delete($order_id, 'post_meta');
+        if ((string) self::meta($order_id, self::META_STEP) !== $step) {
+            throw new RuntimeException('The order\'s step was not saved.');
+        }
+    }
+
+    /**
+     * Paid, or taken back, all of it: read again for two days.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    private static function settle($order_id, $step, array $session)
+    {
+        self::reach($order_id, $step);
+        self::set_state($order_id, $session);
+        self::schedule_at($order_id, array_map(static function ($minutes) {
+            return time() + $minutes * MINUTE_IN_SECONDS;
+        }, self::CHECK_AFTER_PAID));
+    }
+
+    /**
+     * How far the order's payment got. An order paid before 1.0.2 has no
+     * step: its transaction shows it. Refunded by the site: no step, and
+     * nothing here changes it.
+     *
+     * @param  LLMS_Order  $order
+     * @param  LLMS_Transaction  $txn
+     */
+    private static function step($order, $txn)
+    {
+        $order_id = (int) $order->get('id');
+        $step = (string) self::meta($order_id, self::META_STEP);
+
+        switch ((string) $txn->get('status')) {
+            case 'llms-txn-succeeded':
+                return $step !== '' ? $step : ($order->get('status') === 'llms-pending' ? self::PAYING : self::PAID);
+
+            case 'llms-txn-pending':
+                // Taken back, its transaction is Failed: a Pending one is another page's, just recorded.
+                return in_array($step, ['', self::REVERSED_STEP], true) ? self::PAYING : $step;
+
+            case 'llms-txn-failed':
+                $state = self::states($order_id)[(string) $txn->get('gateway_transaction_id')] ?? '';
+
+                return $step !== '' ? $step : ($state !== 'complete:paid' ? self::REVERSED_STEP : '');
+        }
+
+        return '';
+    }
+
+    /**
+     * An order with a transaction: the rest of a step that failed, its money
+     * gone or back, and money on another page.
+     *
      * @param  LLMS_Order  $order
      * @param  LLMS_Transaction  $txn  the order's transaction an Orboni session paid
      * @param  array<string, mixed>  $session
+     *
+     * @throws RuntimeException when LifterLMS did not do a step
      */
-    private static function after_paid($order, $txn, array $session, $event, $paid_here, $state)
+    private static function follow($order, $txn, array $session, $event)
     {
         $order_id = (int) $order->get('id');
         $id = (string) $session['id'];
+        $state = self::state($session);
+        $paid_here = $state === 'complete:paid';
+        $new = (self::states($order_id)[$id] ?? '') !== $state;
 
         if ((string) $txn->get('gateway_transaction_id') === $id) {
-            $txn_status = (string) $txn->get('status');
-            if ($event === self::REVERSED && ! $paid_here && $txn_status === 'llms-txn-succeeded') {
-                // Recorded, so the session paid in full again completes the order again.
-                self::set_meta($order_id, self::META_STATE, $state);
-                self::note($order, sprintf(
-                    /* translators: %s: the amount still counted as received, with its currency */
-                    __('Orboni reports that money which paid this order left the chain (a reorganisation or a double spend); %s still counts as received. The transaction is marked Failed and the enrolment ended until the Orboni dashboard shows it paid again.', 'orboni-for-lifterlms'),
-                    self::money($session, 'amount_received')
-                ));
-                $txn->set('status', 'llms-txn-failed');
-                Orboni_LLMS_Log::error(sprintf('Order %d: payment reversed on session %s.', $order_id, $id));
-            } elseif ($paid_here && $txn_status === 'llms-txn-failed' && (string) self::meta($order_id, self::META_STATE) !== $state) {
-                self::set_meta($order_id, self::META_STATE, $state);
-                self::note($order, sprintf(
-                    /* translators: %s: Orboni session id */
-                    __('Orboni shows session %s paid in full again: the transaction is Succeeded and the order completed again.', 'orboni-for-lifterlms'),
-                    $id
-                ));
-                $txn->set('status', 'llms-txn-succeeded');
-            } elseif ($event === self::EXTRA) {
+            $step = self::step($order, $txn);
+            $left = ! $paid_here && ($event === self::REVERSED || ($session['review_reason'] ?? '') === 'reversed');
+            $grant = $paid_here && in_array($step, [self::PAYING, self::REVERSING, self::REVERSED_STEP], true);
+            $take_back = ! $paid_here && ($step === self::REVERSING || ($left && in_array($step, [self::PAYING, self::PAID], true)));
+
+            if ($step === '' || ! in_array((string) $order->get('status'), ['llms-pending', 'llms-completed', 'llms-failed'], true)) {
+                // Cancelled, put on hold or refunded by an admin meanwhile: left so. Money that
+                // came back, or left, is said, before anyone sends back what never came.
+                if ($grant && $new) {
+                    self::left_alone($order, $session);
+                    self::set_state($order_id, $session);
+                } elseif ($left && $new) {
+                    self::note($order, sprintf(
+                        /* translators: %s: the amount still counted as received, with its currency */
+                        __('Orboni reports that money which paid this order left the chain (a reorganisation or a double spend); %s still counts as received. The order was left as it is.', 'orboni-for-lifterlms'),
+                        self::money($session, 'amount_received')
+                    ));
+                    self::set_state($order_id, $session);
+                    Orboni_LLMS_Log::error(sprintf('Order %d: payment reversed on session %s, the order left as it is.', $order_id, $id));
+                }
+            } elseif ($grant) {
+                if ($step !== self::PAYING) {
+                    self::note($order, sprintf(
+                        /* translators: %s: Orboni session id */
+                        __('Orboni shows session %s paid in full again: the transaction is Succeeded and the order completed again.', 'orboni-for-lifterlms'),
+                        $id
+                    ));
+                    self::reach($order_id, self::PAYING);
+                }
+                self::grant($order_id, $txn, $session);
+            } elseif ($take_back) {
+                if ($step !== self::REVERSING) {
+                    self::note($order, sprintf(
+                        /* translators: %s: the amount still counted as received, with its currency */
+                        __('Orboni reports that money which paid this order left the chain (a reorganisation or a double spend); %s still counts as received. The transaction is marked Failed and the enrolment ended until the Orboni dashboard shows it paid again.', 'orboni-for-lifterlms'),
+                        self::money($session, 'amount_received')
+                    ));
+                    Orboni_LLMS_Log::error(sprintf('Order %d: payment reversed on session %s.', $order_id, $id));
+                    self::reach($order_id, self::REVERSING);
+                }
+                self::take_back($order_id, $txn, $session);
+            }
+
+            if ($event === self::EXTRA) {
                 self::note($order, sprintf(
                     /* translators: %s: the amount received in all, with its currency */
                     __('More money arrived after this order was paid: %s received in all. Orboni does not complete an order twice; send the difference back from your wallet if the student asks.', 'orboni-for-lifterlms'),
@@ -438,15 +759,28 @@ class Orboni_LLMS_Orders
             return;
         }
 
-        // Another of the order's sessions paid too.
-        if ($paid_here && (string) self::meta($order_id, self::META_STATE) !== $state) {
-            self::set_meta($order_id, self::META_STATE, $state);
+        if ($paid_here && $new) {
+            $step = self::step($order, $txn);
+            if ($step === self::REVERSING) {
+                throw new RuntimeException('Its first payment, which left the chain, is still being taken back.');
+            }
+            if ($step === self::REVERSED_STEP && in_array((string) $order->get('status'), ['llms-pending', 'llms-failed'], true)) {
+                // The money that paid it first is gone: this pays it now.
+                if (self::complete($order, $session)) {
+                    self::set_state($order_id, $session);
+                }
+
+                return;
+            }
+
+            // Another of the order's sessions paid too.
             self::note($order, sprintf(
                 /* translators: 1: Orboni session id, 2: the amount received, with its currency */
                 __('This order was already paid, and another payment page (%1$s) was paid as well: %2$s. Send it back to the student from your wallet.', 'orboni-for-lifterlms'),
                 $id,
                 self::money($session, 'amount_received')
             ));
+            self::set_state($order_id, $session);
             Orboni_LLMS_Log::error(sprintf('Order %d: paid twice, again by session %s.', $order_id, $id));
         }
     }

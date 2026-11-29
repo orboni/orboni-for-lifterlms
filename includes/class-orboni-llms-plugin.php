@@ -75,21 +75,20 @@ class Orboni_LLMS_Plugin
         $id = (string) Orboni_LLMS_Orders::meta($order_id, Orboni_LLMS_Orders::META_SESSION);
         $secret = Orboni_LLMS_Settings::secret_key();
         $session = null;
-        if ($id !== '' && $secret !== '' && $order->get('status') === 'llms-pending') {
+        if ($id !== '' && $secret !== '' && ($order->get('status') === 'llms-pending' || Orboni_LLMS_Orders::unfinished($order_id))) {
             $api = new Orboni_LLMS_Api($secret);
-            $session = $action === 'cancel' ? $api->expire_session($id) : $api->get_session($id);
-            // Closed already (it ran out, or was paid): read as it is.
-            if ($action === 'cancel' && is_wp_error($session)) {
-                $session = $api->get_session($id);
+            if ($action === 'cancel') {
+                // Refused when it is closed already (it ran out, or was paid): read below as it is.
+                $api->expire_session($id);
             }
-            if (is_wp_error($session)) {
-                Orboni_LLMS_Log::error(sprintf('Order %d: could not read session %s on the student\'s return: %s', $order_id, $id, $session->get_error_message()));
-                $session = null;
-            } else {
-                Orboni_LLMS_Orders::apply_locked($order_id, $session);
-                if ($action === 'cancel' && ($session['status'] ?? '') === 'expired' && ($session['payment_status'] ?? '') === 'unpaid') {
-                    Orboni_LLMS_Orders::note($order_id, __('The student left the Orboni payment page by its back link; the page was closed.', 'orboni-for-lifterlms'));
-                }
+            [$result, $session] = Orboni_LLMS_Orders::sync($order_id, $id);
+            if ($result === 'busy') {
+                // The webhook is applying it: read only to tell the student.
+                $read = $api->get_session($id);
+                $session = is_wp_error($read) ? null : $read;
+            }
+            if ($action === 'cancel' && $result === 'applied' && ($session['status'] ?? '') === 'expired' && ($session['payment_status'] ?? '') === 'unpaid') {
+                Orboni_LLMS_Orders::note($order_id, __('The student left the Orboni payment page by its back link; the page was closed.', 'orboni-for-lifterlms'));
             }
             $order = Orboni_LLMS_Orders::get($order_id);
         }
@@ -170,9 +169,7 @@ class Orboni_LLMS_Plugin
             return;
         }
 
-        $state = explode(':', (string) Orboni_LLMS_Orders::meta($order_id, Orboni_LLMS_Orders::META_STATE));
-        $payment = $state[2] ?? '';
-        if ($payment === 'paid' || in_array($payment, ['processing', 'partially_paid', 'held'], true)) {
+        if (Orboni_LLMS_Orders::waiting($order_id)) {
             echo '<div class="llms-notice llms-info">'.esc_html(self::on_its_way()).'</div>';
 
             return;

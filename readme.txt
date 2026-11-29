@@ -5,7 +5,7 @@ Requires at least: 6.5
 Tested up to: 7.1
 Requires PHP: 7.4
 Requires Plugins: lifterlms
-Stable tag: 1.0.1
+Stable tag: 1.0.2
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -91,7 +91,7 @@ Yes. Each site adds its own webhook endpoint, and each one acts only on its own 
 This plugin connects to Orboni (https://orboni.com), the payment service it exists for. Without it the plugin does nothing.
 
 * **When a student checks out with "Crypto"**, the plugin sends Orboni the order's total and currency, the course's or membership's title and its plan's, the order's number, your site's name, the student's email address and language, the addresses to return the student to, the order's id and a short hash of your site's address (to tell your sites apart). Orboni uses them to draw the payment page and to send the student a receipt.
-* **When the student returns, when a webhook arrives, and in a few scheduled checks after the payment page is opened and after it expires**, the plugin asks Orboni for the payment's status by its session id. When the student leaves the payment page by its back link, the plugin asks Orboni to close that page.
+* **When the student returns, when a webhook arrives, and in scheduled checks after the payment page is opened, after it expires, and for two days after it is paid**, the plugin asks Orboni for the payment's status by its session id. When the student leaves the payment page by its back link, the plugin asks Orboni to close that page.
 * **Orboni sends your site webhooks** about the payment to `/wp-json/orboni-lifterlms/v1/webhook`, signed with your endpoint's secret.
 * The student pays on Orboni's own payment page at `https://orboni.com/pay/…`.
 
@@ -105,6 +105,16 @@ Every request carries your Orboni secret key. Orboni's [Terms of Service](https:
 4. An order paid with crypto, with its transaction and notes.
 
 == Changelog ==
+
+= 1.0.2 =
+* When LifterLMS cannot finish a paid order (its transaction, completing it, enrolling the student), the plugin tries again, also when Orboni sends the webhook again, instead of taking the payment as done. The same goes for taking an order back.
+* A paid order is read back for two days: money that left the chain, or came back, is seen even when its webhook is lost.
+* The scheduled checks read the order's newest ten payment pages, not only the last one.
+* A note says so when money left the chain for an order that was cancelled, put on hold or refunded in LifterLMS, which is left as it is.
+* When an order was completed by hand, its Orboni payment adds a note asking you to check it. The note no longer says to send the money back.
+* When the money that paid an order left the chain and the student then pays another payment page of that order, that payment completes it. The note no longer says to send it back.
+* An amount Orboni does not take is named at checkout, instead of "not available right now".
+* A new lock for each order, kept in the database itself.
 
 = 1.0.1 =
 * The notice that a newer LifterLMS is needed shows on the Plugins screen only.

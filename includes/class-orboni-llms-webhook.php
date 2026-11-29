@@ -80,21 +80,15 @@ class Orboni_LLMS_Webhook
             return self::answer(200, 'ignored');
         }
 
-        $session = (new Orboni_LLMS_Api($key))->get_session($id);
-        if (is_wp_error($session)) {
-            Orboni_LLMS_Log::error(sprintf('Webhook %s, order %d: could not read session %s back: %s', $type, $reference, $id, $session->get_error_message()));
+        [$result] = Orboni_LLMS_Orders::sync((int) $reference, $id, $type, (string) ($event['id'] ?? ''));
+        Orboni_LLMS_Log::info(sprintf('Webhook %s, order %d: %s.', $type, $reference, $result));
 
-            return self::answer(503, 'retry_later');
+        // Not all done: Orboni sends it again.
+        if (in_array($result, ['busy', 'unavailable', 'failed'], true)) {
+            return self::answer(503, $result);
         }
 
-        $taken = Orboni_LLMS_Orders::apply_locked((int) $reference, $session, $type, (string) ($event['id'] ?? ''));
-        if ($taken === null) {
-            return self::answer(503, 'busy');
-        }
-
-        Orboni_LLMS_Log::info(sprintf('Webhook %s, order %d: %s.', $type, $reference, $taken ? 'applied' : 'already taken'));
-
-        return self::answer(200, $taken ? 'received' : 'duplicate');
+        return self::answer(200, $result === 'applied' ? 'received' : $result);
     }
 
     private static function answer($code, $result)
