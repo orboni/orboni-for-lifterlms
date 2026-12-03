@@ -96,7 +96,7 @@ class Orboni_LLMS_Gateway extends LLMS_Payment_Gateway
         $fields[] = [
             'type' => 'custom-html',
             'value' => '<p><strong>'.esc_html__('Webhook address', 'orboni-for-lifterlms').'</strong><br><code>'.esc_html(Orboni_LLMS_Webhook::url()).'</code></p>'
-                .'<p>'.esc_html__('Orders are completed without it too, when the student comes back from the payment page and by checks a few minutes later; with it, at once.', 'orboni-for-lifterlms').'</p>',
+                .'<p>'.esc_html__('Orders are completed without it too, when the student comes back from the payment page or at the next scheduled check, which can be hours later; with it, at once.', 'orboni-for-lifterlms').'</p>',
         ];
 
         return $fields;
@@ -146,8 +146,18 @@ class Orboni_LLMS_Gateway extends LLMS_Payment_Gateway
 
         // Checked out again while a payment for the order is on its way, or paid
         // meanwhile on the page open before: the order follows that, never a second page.
+        // A page that cannot be read now may be one of those: none is made then.
         $existing = (string) Orboni_LLMS_Orders::meta($order_id, Orboni_LLMS_Orders::META_SESSION);
         $session = $existing !== '' ? $api->get_session($existing) : null;
+        if (is_wp_error($session) && ! self::not_found($session)) {
+            Orboni_LLMS_Log::error(sprintf('Order %d: could not read session %s, so no new one is made: %s', $order_id, $existing, $session->get_error_message()));
+
+            return llms_add_notice(self::unavailable(), 'error');
+        }
+        if (is_array($session) && self::part_paid_closed($session)) {
+            // Part of it arrived before the page closed: the site settles that first.
+            return llms_add_notice(self::part_paid(), 'notice');
+        }
         if (is_array($session) && self::money_moving($session)) {
             Orboni_LLMS_Orders::sync($order_id, $existing);
             $order = Orboni_LLMS_Orders::get($order_id);
@@ -167,15 +177,42 @@ class Orboni_LLMS_Gateway extends LLMS_Payment_Gateway
     }
 
     /**
-     * Money arrived, or is on its way, on this session: a payment the order follows.
+     * Money arrived, or is on its way, on this session: a payment the order
+     * follows. Part of the amount on a page that closed is not one.
      *
      * @param  array<string, mixed>  $session
      */
-    private static function money_moving(array $session)
+    public static function money_moving(array $session)
     {
         $payment = (string) ($session['payment_status'] ?? '');
 
-        return $payment === 'paid' || in_array($payment, ['processing', 'partially_paid', 'held'], true);
+        return in_array($payment, ['paid', 'processing', 'held'], true)
+            || ($payment === 'partially_paid' && ($session['status'] ?? '') !== 'expired');
+    }
+
+    /**
+     * The page closed with part of the amount paid: Orboni will not complete
+     * the order, and a new page would ask for all of it again.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    public static function part_paid_closed(array $session)
+    {
+        return ($session['status'] ?? '') === 'expired' && ($session['payment_status'] ?? '') === 'partially_paid';
+    }
+
+    /** What the student is told of a page that closed part paid: at checkout, back from it, on the order's page. */
+    public static function part_paid()
+    {
+        return __('Part of your payment arrived before the payment page closed. Please contact us about this order before paying again: what you sent is not lost.', 'orboni-for-lifterlms');
+    }
+
+    /** Orboni has no such session (another key's mode, a site moved): nothing can be paid on it. */
+    public static function not_found(WP_Error $error)
+    {
+        $data = $error->get_error_data();
+
+        return $error->get_error_code() === 'orboni_bad_session_id' || (is_array($data) && (int) ($data['status'] ?? 0) === 404);
     }
 
     /**
@@ -325,8 +362,9 @@ class Orboni_LLMS_Gateway extends LLMS_Payment_Gateway
             'client_reference_id' => (string) $order_id,
             'customer_email' => is_email($email) ? $email : null,
             'locale' => str_replace('_', '-', (string) $locale),
-            'success_url' => Orboni_LLMS_Plugin::return_url($order_id, 'return'),
-            'cancel_url' => Orboni_LLMS_Plugin::return_url($order_id, 'cancel'),
+            // Orboni puts the page's own id in place of the placeholder: the student comes back to the page they left.
+            'success_url' => Orboni_LLMS_Plugin::return_url($order_id, 'return', Orboni_LLMS_Plugin::SESSION_PLACEHOLDER),
+            'cancel_url' => Orboni_LLMS_Plugin::return_url($order_id, 'cancel', Orboni_LLMS_Plugin::SESSION_PLACEHOLDER),
             'metadata' => [
                 'lifterlms_order_id' => (string) $order_id,
                 'lifterlms_site' => Orboni_LLMS_Settings::site_key(),

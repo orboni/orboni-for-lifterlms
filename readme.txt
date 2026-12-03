@@ -5,7 +5,7 @@ Requires at least: 6.5
 Tested up to: 7.1
 Requires PHP: 7.4
 Requires Plugins: lifterlms
-Stable tag: 1.0.2
+Stable tag: 1.0.3
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -31,14 +31,16 @@ The payment page offers only the coins you have set a wallet for in the Orboni d
 * The student picks "Crypto" at checkout and is sent to Orboni's payment page, in their language, with the course or membership, its plan and the order's total in your site's currency.
 * The page shows the exact amount in the chosen coin, an address and a QR code, and follows the transfer on the chain.
 * Orboni tells your site with a signed webhook, and the order moves on: Pending while the payment confirms, then a succeeded transaction — LifterLMS completes the order, enrols the student and sends its receipt.
-* Without a webhook the plugin still reads the payment back when the student returns to your site, and checks again by itself a few minutes later.
+* Without a webhook the plugin still reads the payment back when the student returns to your site, and checks again by itself: a few minutes after the payment page opens and after it expires, until a day after it expired (Orboni still completes a payment that arrives that late), and every few hours for up to 14 days while a payment is on its way or held for your review.
 
 **Built for real orders**
 
 * Underpaid payments, and payments held for your review, keep the order Pending with a note, so nobody is enrolled by mistake. A reversed payment marks its transaction Failed, which ends the enrolment until it is paid again. An overpaid order is completed, and a note says how much arrived.
 * A student who checks out again gets the same payment page while it has more than five minutes left. An order whose page ran out stays Pending, and the student pays it again from the course's checkout, which takes the same order up.
-* The payment page's back link closes the page and brings the student back to the course's checkout, to pay again or another way.
-* The student's order page says when a payment is on its way, or links to pay an order that waits for one.
+* The payment page's back link closes that page, and no other, while nothing is paid on it, and brings the student back to the course's checkout, to pay again or another way. A page with a payment confirming, or one that has just run out, is not closed, so a payment sent in time is never held for review. A student who comes back from an older payment page they paid is not sent to pay a newer one.
+* When the order's payment page cannot be read (Orboni not answering), checking out again makes no second page: money may be on its way on the first.
+* An order cancelled in LifterLMS has its payment pages that can still be paid closed at Orboni, a page that ran out less than a day ago included. Money that still arrives on one is held for your review in the Orboni dashboard. A page with a payment on its way is left open, and a note on the order names it.
+* The student's order page says when a payment is on its way, or links to pay an order that waits for one. When a payment page closed part paid, the student is asked to contact you instead, and is not offered a new page that would ask for all of it again.
 * Test keys let you try the whole flow before you take real payments.
 
 Your site can sell in US dollars, euros, pounds, Swiss francs, złoty, Czech koruna, forints, lei, Danish, Swedish and Norwegian kroner, Icelandic krónur, lira, yen, won, yuan, Hong Kong and Singapore dollars, rupees, rupiah, ringgit, pesos (Philippine and Mexican), baht, shekels, Australian, New Zealand and Canadian dollars, reais, rand, hryvnias, Argentine and Chilean pesos, dirhams, riyals, Taiwan dollars and đồng. Orboni turns the price into dollars at the rate of the day (the European Central Bank's, or the market's for a currency the ECB does not publish), and the student pays that in the coin they pick. A payment is worth at least $1.
@@ -68,7 +70,7 @@ Orboni takes 37 currencies, listed above: the payment page shows the order's tot
 
 = What happens if a student sends too little or too much? =
 
-Too little: the payment page asks for the rest, and the order stays Pending with a note. If the page expires part paid, it stays Pending for you to settle with the student. Too much: the order is completed, and a note says how much arrived in all; send the difference back from your own wallet. Only a payment far above the total (over twice it, and over $50 more) to a Bitcoin-style address is held for your review in the Orboni dashboard first, since it may be someone else's payment; the order stays Pending until you accept it there.
+Too little: the payment page asks for the rest, and the order stays Pending with a note. If the page expires part paid, it stays Pending for you to settle with the student, who is asked to contact you. Too much: the order is completed, and a note says how much arrived in all; send the difference back from your own wallet. Only a payment far above the total (over twice it, and over $50 more) to a Bitcoin-style address is held for your review in the Orboni dashboard first, since it may be someone else's payment; the order stays Pending until you accept it there.
 
 = How do refunds work? =
 
@@ -91,7 +93,7 @@ Yes. Each site adds its own webhook endpoint, and each one acts only on its own 
 This plugin connects to Orboni (https://orboni.com), the payment service it exists for. Without it the plugin does nothing.
 
 * **When a student checks out with "Crypto"**, the plugin sends Orboni the order's total and currency, the course's or membership's title and its plan's, the order's number, your site's name, the student's email address and language, the addresses to return the student to, the order's id and a short hash of your site's address (to tell your sites apart). Orboni uses them to draw the payment page and to send the student a receipt.
-* **When the student returns, when a webhook arrives, and in scheduled checks after the payment page is opened, after it expires, and for two days after it is paid**, the plugin asks Orboni for the payment's status by its session id. When the student leaves the payment page by its back link, the plugin asks Orboni to close that page.
+* **When the student returns, when a webhook arrives, and in scheduled checks after the payment page is opened, for a day after it expires (up to 14 days while a payment is on its way or held for your review), and for two days after it is paid**, the plugin asks Orboni for the payment's status by its session id. When the student leaves the payment page by its back link with nothing paid on it, the plugin asks Orboni to close that page, and when an order is cancelled, to close its pages that can still be paid.
 * **Orboni sends your site webhooks** about the payment to `/wp-json/orboni-lifterlms/v1/webhook`, signed with your endpoint's secret.
 * The student pays on Orboni's own payment page at `https://orboni.com/pay/…`.
 
@@ -105,6 +107,15 @@ Every request carries your Orboni secret key. Orboni's [Terms of Service](https:
 4. An order paid with crypto, with its transaction and notes.
 
 == Changelog ==
+
+= 1.0.3 =
+* Without a webhook, a payment that arrives up to a day after its payment page expired is still recorded: Orboni completes such a payment, and the scheduled checks now go on for a day after the page expires instead of 65 minutes.
+* A payment still on its way, or held for your review, is checked again every few hours for up to 14 days, so it is recorded once final or once you accept it, even without a webhook, and even when a check fails along the way.
+* The student comes back to the payment page they left: one they paid completes the order even while a newer page is open, and they are never sent on to the newer one. Its back link closes that page, and no other, and only while nothing is paid on it: a page with a payment confirming, or one that has run out, is no longer closed, which held a payment sent in time for review.
+* When the order's payment page cannot be read, checking out again says crypto is not available right now instead of making a second page, and a student coming back is told the payment could not be checked yet.
+* An order cancelled in LifterLMS has its payment pages that can still be paid closed at Orboni, a page that ran out less than a day ago included: money that still arrives on one is held for your review in the Orboni dashboard. A page with a payment on its way, or held for your review, is left as it is, and a page that cannot be checked is not closed blind: a note on the order names it. An order whose pages all ran out over a day ago is cancelled without asking Orboni.
+* A payment page that closed part paid no longer tells the student the payment is on its way, at checkout, back from the page or on the order's page: they are asked to contact you, and no new page is made.
+* A payment page Orboni has no record of (made with a key of the other mode) counts as one that ran out unpaid, and is not checked again and again.
 
 = 1.0.2 =
 * When LifterLMS cannot finish a paid order (its transaction, completing it, enrolling the student), the plugin tries again, also when Orboni sends the webhook again, instead of taking the payment as done. The same goes for taking an order back.

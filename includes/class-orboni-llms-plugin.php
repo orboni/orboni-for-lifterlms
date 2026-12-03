@@ -12,6 +12,9 @@ class Orboni_LLMS_Plugin
     /** The query argument of the return and back addresses. */
     public const ACTION_ARG = 'orboni-lifterlms';
 
+    /** Orboni puts the page's id in its place in the return and back addresses. */
+    public const SESSION_PLACEHOLDER = '{CHECKOUT_SESSION_ID}';
+
     public static function register()
     {
         add_filter('lifterlms_payment_gateways', [self::class, 'add_gateway']);
@@ -31,24 +34,37 @@ class Orboni_LLMS_Plugin
         return $gateways;
     }
 
-    /** Where Orboni's payment page sends the student: `return` once paid, `cancel` by its back link. */
-    public static function return_url($order_id, $action)
+    /**
+     * Where Orboni's payment page sends the student: `return` once paid,
+     * `cancel` by its back link; with the page's id.
+     */
+    public static function return_url($order_id, $action, $session = '')
     {
-        return add_query_arg([
+        $url = add_query_arg([
             self::ACTION_ARG => $action,
             'order' => (int) $order_id,
             'key' => Orboni_LLMS_Orders::token($order_id),
         ], home_url('/'));
+
+        // Added as it is: the placeholder's braces are what Orboni looks for.
+        return $session !== '' ? $url.'&session='.$session : $url;
     }
 
     /**
-     * The student back from the payment page. The session is read and
-     * applied first, so the order is right even before the webhook comes, or
-     * without one; then: paid → LifterLMS's own page after a purchase; on its
-     * way → the order, saying so; still open → the same payment page; ran
-     * out → the course's checkout, which takes the order up again. By the
-     * page's back link the page is closed first, and an unpaid order goes
-     * back to that checkout, to pay again or another way.
+     * The student back from the payment page. The page they come from (the
+     * order's current one when the address does not name one of its own) is
+     * read and applied first, so the order is right even before the webhook
+     * comes, or without one; then: paid → LifterLMS's own page after a
+     * purchase; on its way → the order, saying so; closed part paid → the
+     * order, asking the student to contact the site; still open → that same
+     * payment page, never another; ran out, or Orboni has no such page → the
+     * course's checkout, which takes the order up again. By the page's back
+     * link that page, and no other, is closed while it is open with nothing
+     * paid on it, and an unpaid order goes back to that checkout, to pay again
+     * or another way. Never a page money is on its way to (its "Cancel and go
+     * back" shows while a payment confirms), nor one that ran out (its "Back
+     * to the store", while a transfer sent at its last second may still
+     * come): closed, that payment would be held for review.
      */
     public static function on_return()
     {
@@ -59,6 +75,7 @@ class Orboni_LLMS_Plugin
         $action = sanitize_key(wp_unslash($_GET[self::ACTION_ARG]));
         $order_id = absint(wp_unslash($_GET['order']));
         $key = sanitize_text_field(wp_unslash($_GET['key']));
+        $from = isset($_GET['session']) ? sanitize_text_field(wp_unslash($_GET['session'])) : '';
         // phpcs:enable WordPress.Security.NonceVerification.Recommended
         if (! in_array($action, ['return', 'cancel'], true)) {
             return;
@@ -72,23 +89,33 @@ class Orboni_LLMS_Plugin
             exit;
         }
 
-        $id = (string) Orboni_LLMS_Orders::meta($order_id, Orboni_LLMS_Orders::META_SESSION);
+        // The page the student left, when it is one of the order's own; otherwise its current one.
+        $id = in_array($from, Orboni_LLMS_Orders::sessions($order_id), true) ? $from : (string) Orboni_LLMS_Orders::meta($order_id, Orboni_LLMS_Orders::META_SESSION);
         $secret = Orboni_LLMS_Settings::secret_key();
         $session = null;
+        $result = '';
         if ($id !== '' && $secret !== '' && ($order->get('status') === 'llms-pending' || Orboni_LLMS_Orders::unfinished($order_id))) {
             $api = new Orboni_LLMS_Api($secret);
-            if ($action === 'cancel') {
-                // Refused when it is closed already (it ran out, or was paid): read below as it is.
-                $api->expire_session($id);
-            }
             [$result, $session] = Orboni_LLMS_Orders::sync($order_id, $id);
+            if ($action === 'cancel' && $result === 'applied' && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid') {
+                // Left with nothing paid on it: closed, so nothing arrives on it later.
+                $closed = $api->expire_session($id);
+                if (is_wp_error($closed)) {
+                    Orboni_LLMS_Log::error(sprintf('Order %d: the student went back, but session %s could not be closed: %s', $order_id, $id, $closed->get_error_message()));
+                } else {
+                    // Paid in the meantime, it is answered as it is: the order follows that.
+                    [$result, $read] = Orboni_LLMS_Orders::sync($order_id, $id);
+                    $session = is_array($read) ? $read : $closed;
+                    if (! empty($closed['closed_at'])) {
+                        Orboni_LLMS_Orders::note($order_id, __('The student left the Orboni payment page by its back link; the page was closed.', 'orboni-for-lifterlms'));
+                    }
+                }
+            }
             if ($result === 'busy') {
                 // The webhook is applying it: read only to tell the student.
                 $read = $api->get_session($id);
+                $result = is_wp_error($read) && Orboni_LLMS_Gateway::not_found($read) ? 'gone' : $result;
                 $session = is_wp_error($read) ? null : $read;
-            }
-            if ($action === 'cancel' && $result === 'applied' && ($session['status'] ?? '') === 'expired' && ($session['payment_status'] ?? '') === 'unpaid') {
-                Orboni_LLMS_Orders::note($order_id, __('The student left the Orboni payment page by its back link; the page was closed.', 'orboni-for-lifterlms'));
             }
             $order = Orboni_LLMS_Orders::get($order_id);
         }
@@ -111,9 +138,23 @@ class Orboni_LLMS_Plugin
             wp_safe_redirect($order->get_view_link(), 303);
             exit;
         }
+        if (is_array($session) && Orboni_LLMS_Gateway::part_paid_closed($session)) {
+            llms_add_notice(Orboni_LLMS_Gateway::part_paid(), 'notice');
+            wp_safe_redirect($order->get_view_link(), 303);
+            exit;
+        }
 
-        if ($action === 'return' && Orboni_LLMS_Gateway::reusable($session)) {
+        // Still open: the page they came from, never another.
+        if ($action === 'return' && Orboni_LLMS_Gateway::reusable($session) && $session['id'] === $id) {
             Orboni_LLMS_Gateway::redirect_to($session['url']);
+        }
+
+        // Orboni could not be read: nothing is said to be paid or not. It has no such page
+        // (`gone`): nothing can be paid on it, and the student is told as of a page that ran out.
+        if (! is_array($session) && $result !== 'gone' && $id !== '' && $secret !== '') {
+            llms_add_notice(__('Your payment could not be checked just now. If you paid, your order is completed by itself once the payment is confirmed; you can close this page.', 'orboni-for-lifterlms'), 'notice');
+            wp_safe_redirect($order->get_view_link(), 303);
+            exit;
         }
 
         llms_add_notice($action === 'cancel'
@@ -125,16 +166,14 @@ class Orboni_LLMS_Plugin
 
     /**
      * Money arrived or on its way that does not complete the order by
-     * itself yet: confirming, short of the amount, held, or paid against an
-     * order that now costs more.
+     * itself yet: confirming, short of the amount on a page still open,
+     * held, or paid against an order that now costs more.
      *
      * @param  array<string, mixed>  $session
      */
     private static function waiting(array $session)
     {
-        $payment = (string) ($session['payment_status'] ?? '');
-
-        return $payment === 'paid' || in_array($payment, ['processing', 'partially_paid', 'held'], true);
+        return Orboni_LLMS_Gateway::money_moving($session);
     }
 
     private static function on_its_way()
@@ -158,7 +197,8 @@ class Orboni_LLMS_Plugin
 
     /**
      * On the student's own order page, for a Pending crypto order: that the
-     * payment is on its way, or a link to pay it.
+     * payment is on its way, that part of it came on a page that closed, or
+     * a link to pay it.
      */
     public static function order_page_line()
     {
@@ -171,6 +211,12 @@ class Orboni_LLMS_Plugin
 
         if (Orboni_LLMS_Orders::waiting($order_id)) {
             echo '<div class="llms-notice llms-info">'.esc_html(self::on_its_way()).'</div>';
+
+            return;
+        }
+        if (Orboni_LLMS_Orders::part_paid_closed($order_id)) {
+            // No link to pay: the student would pay all of it again.
+            echo '<div class="llms-notice llms-info">'.esc_html(Orboni_LLMS_Gateway::part_paid()).'</div>';
 
             return;
         }
@@ -210,7 +256,7 @@ class Orboni_LLMS_Plugin
         }
         $webhook = Orboni_LLMS_Settings::saved_webhook_secret();
         if ($webhook !== '' && Orboni_LLMS_Settings::webhook_secret() === '') {
-            $notices[] = ['error', __('The webhook signing secret starts with whsec_: until it does, webhooks are refused, and orders are completed only when the student comes back or by a check a few minutes later.', 'orboni-for-lifterlms')];
+            $notices[] = ['error', __('The webhook signing secret starts with whsec_: until it does, webhooks are refused, and orders are completed only when the student comes back or at the next scheduled check, which can be hours later.', 'orboni-for-lifterlms')];
         }
         if (Orboni_LLMS_Settings::is_test_key()) {
             $notices[] = ['info', __('Crypto is in test mode: a test key makes test payments only. Open the payment page while signed in to your Orboni dashboard to simulate one.', 'orboni-for-lifterlms')];
