@@ -5,7 +5,7 @@ Requires at least: 6.5
 Tested up to: 7.1
 Requires PHP: 7.4
 Requires Plugins: lifterlms
-Stable tag: 1.0.3
+Stable tag: 1.0.4
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -107,6 +107,9 @@ Every request carries your Orboni secret key. Orboni's [Terms of Service](https:
 4. An order paid with crypto, with its transaction and notes.
 
 == Changelog ==
+
+= 1.0.4 =
+* While Orboni cannot be reached, cancelling orders, one or many, no longer waits for Orboni page after page (up to 40 seconds each): each payment page is asked once, with a five-second wait, and once Orboni does not answer, the rest of that request's pages are not asked. Each page left unread gets its note, asking you to check it in the Orboni dashboard; none is ever closed unread.
 
 = 1.0.3 =
 * Without a webhook, a payment that arrives up to a day after its payment page expired is still recorded: Orboni completes such a payment, and the scheduled checks now go on for a day after the page expires instead of 65 minutes.
