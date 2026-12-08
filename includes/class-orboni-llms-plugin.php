@@ -64,7 +64,10 @@ class Orboni_LLMS_Plugin
      * or another way. Never a page money is on its way to (its "Cancel and go
      * back" shows while a payment confirms), nor one that ran out (its "Back
      * to the store", while a transfer sent at its last second may still
-     * come): closed, that payment would be held for review.
+     * come): closed, that payment would be held for review. Nor one past its
+     * time, another order's, or one with a coin chosen on it (an address was
+     * shown, and the student may have sent from an exchange): that one is
+     * left open with a note, once.
      */
     public static function on_return()
     {
@@ -94,11 +97,22 @@ class Orboni_LLMS_Plugin
         $secret = Orboni_LLMS_Settings::secret_key();
         $session = null;
         $result = '';
+        $spared = false;
         if ($id !== '' && $secret !== '' && ($order->get('status') === 'llms-pending' || Orboni_LLMS_Orders::unfinished($order_id))) {
             $api = new Orboni_LLMS_Api($secret);
             [$result, $session] = Orboni_LLMS_Orders::sync($order_id, $id);
-            if ($action === 'cancel' && $result === 'applied' && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid') {
-                // Left with nothing paid on it: closed, so nothing arrives on it later.
+            if ($action === 'cancel' && $result === 'applied' && Orboni_LLMS_Orders::picking($order, $session)) {
+                // A coin chosen on it: an address was shown, and the student may have sent the payment from an exchange.
+                $spared = true;
+                if (Orboni_LLMS_Orders::spare($order_id, $id)) {
+                    Orboni_LLMS_Orders::note($order_id, sprintf(
+                        /* translators: %s: Orboni checkout session id */
+                        __('The student went back from the Orboni payment page (session %s) after choosing a coin on it, so it was left open: they may have sent the payment from an exchange. A payment that arrives on it still completes this order.', 'orboni-for-lifterlms'),
+                        $id
+                    ));
+                }
+            } elseif ($action === 'cancel' && $result === 'applied' && Orboni_LLMS_Orders::untouched($order, $session)) {
+                // Nobody may be paying it (this order's, open, nothing paid, within its time, no coin chosen): closed, so nothing arrives on it later.
                 $closed = $api->expire_session($id);
                 if (is_wp_error($closed)) {
                     Orboni_LLMS_Log::error(sprintf('Order %d: the student went back, but session %s could not be closed: %s', $order_id, $id, $closed->get_error_message()));
@@ -157,9 +171,14 @@ class Orboni_LLMS_Plugin
             exit;
         }
 
-        llms_add_notice($action === 'cancel'
-            ? __('The crypto payment was cancelled. Your order is kept: pay it here, with crypto or another way.', 'orboni-for-lifterlms')
-            : __('The payment page closed before a payment arrived. Your order is kept: pay it again here.', 'orboni-for-lifterlms'), 'notice');
+        if ($spared) {
+            $said = __('Your order is kept: pay it here, with crypto or another way. If you already sent the payment to the page you left, you are enrolled once it is confirmed.', 'orboni-for-lifterlms');
+        } elseif ($action === 'cancel') {
+            $said = __('The crypto payment was cancelled. Your order is kept: pay it here, with crypto or another way.', 'orboni-for-lifterlms');
+        } else {
+            $said = __('The payment page closed before a payment arrived. Your order is kept: pay it again here.', 'orboni-for-lifterlms');
+        }
+        llms_add_notice($said, 'notice');
         wp_safe_redirect(self::checkout_url($order), 303);
         exit;
     }
