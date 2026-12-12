@@ -125,11 +125,34 @@ class Orboni_LLMS_Settings
 
     /**
      * This site among others on the same Orboni project: in the idempotency
-     * key and the session's metadata, so two sites' order 42 never meet.
+     * key and the session's metadata, so two sites' order 42 never meet. The
+     * home address as saved, not `home_url()`, which a language plugin
+     * (WPML's or Polylang's language folders) or a request over https
+     * changes from one request to the next: a page made in the student's
+     * request would read as another site's in the webhook's.
      */
     public static function site_key()
     {
+        return substr(hash('sha256', untrailingslashit((string) get_option('home'))), 0, 12);
+    }
+
+    /**
+     * The marker 1.0.5 and earlier put on their pages: a hash of
+     * `home_url()` as this request has it. Still taken as this site's, so a
+     * page open, or with money on its way, when the plugin was updated is
+     * never left behind.
+     */
+    public static function legacy_site_key()
+    {
         return substr(hash('sha256', (string) home_url()), 0, 12);
+    }
+
+    /** Whether a session's site marker is this site's: the one made now, or the one before 1.0.6. */
+    public static function is_site($marker)
+    {
+        $marker = is_string($marker) ? $marker : '';
+
+        return $marker !== '' && ($marker === self::site_key() || $marker === self::legacy_site_key());
     }
 
     /** The gateway's settings screen. */

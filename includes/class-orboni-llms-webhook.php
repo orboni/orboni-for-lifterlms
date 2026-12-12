@@ -67,8 +67,8 @@ class Orboni_LLMS_Webhook
 
         $id = (string) ($object['id'] ?? '');
         $reference = (string) ($object['client_reference_id'] ?? '');
-        $site = (string) (((array) ($object['metadata'] ?? []))['lifterlms_site'] ?? '');
-        if (preg_match(Orboni_LLMS_Api::SESSION_ID, $id) !== 1 || ! ctype_digit($reference) || $site !== Orboni_LLMS_Settings::site_key()) {
+        $site = ((array) ($object['metadata'] ?? []))['lifterlms_site'] ?? '';
+        if (preg_match(Orboni_LLMS_Api::SESSION_ID, $id) !== 1 || ! ctype_digit($reference) || ! Orboni_LLMS_Settings::is_site($site)) {
             // Another site's, or a payment link's: not ours to act on.
             return self::answer(200, 'ignored');
         }

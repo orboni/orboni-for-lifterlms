@@ -164,8 +164,13 @@ class Orboni_LLMS_Gateway extends LLMS_Payment_Gateway
             if ($order && $order->get('status') === 'llms-completed') {
                 return $this->complete_transaction($order);
             }
+            // Part paid on a page still open that asks what the order costs: back to it, where the rest is asked for.
+            if ($order && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'partially_paid'
+                && is_string($session['url'] ?? null) && Orboni_LLMS_Orders::covers($order, $session)) {
+                self::redirect_to($session['url']);
+            }
 
-            return llms_add_notice(__('A payment for this order has already arrived or is on its way. You will be enrolled as soon as it is final; check the order under My Orders.', 'orboni-for-lifterlms'), 'notice');
+            return llms_add_notice(Orboni_LLMS_Plugin::told($session, $order_id), 'notice');
         }
 
         $url = self::session_url($order, $api, $amount, $currency, $session);

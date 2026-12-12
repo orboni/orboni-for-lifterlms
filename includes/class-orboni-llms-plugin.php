@@ -105,11 +105,14 @@ class Orboni_LLMS_Plugin
                 // A coin chosen on it: an address was shown, and the student may have sent the payment from an exchange.
                 $spared = true;
                 if (Orboni_LLMS_Orders::spare($order_id, $id)) {
-                    Orboni_LLMS_Orders::note($order_id, sprintf(
+                    if (Orboni_LLMS_Orders::covers(Orboni_LLMS_Orders::get($order_id) ?: $order, $session)) {
                         /* translators: %s: Orboni checkout session id */
-                        __('The student went back from the Orboni payment page (session %s) after choosing a coin on it, so it was left open: they may have sent the payment from an exchange. A payment that arrives on it still completes this order.', 'orboni-for-lifterlms'),
-                        $id
-                    ));
+                        $line = __('The student went back from the Orboni payment page (session %s) after choosing a coin on it, so it was left open: they may have sent the payment from an exchange. A payment that arrives on it still completes this order.', 'orboni-for-lifterlms');
+                    } else {
+                        /* translators: %s: Orboni checkout session id */
+                        $line = __('The student went back from the Orboni payment page (session %s) after choosing a coin on it, so it was left open: they may have sent the payment from an exchange. It no longer asks what this order costs now, so a payment that arrives on it does not complete the order by itself: a note here says so.', 'orboni-for-lifterlms');
+                    }
+                    Orboni_LLMS_Orders::note($order_id, sprintf($line, $id));
                 }
             } elseif ($action === 'cancel' && $result === 'applied' && Orboni_LLMS_Orders::untouched($order, $session)) {
                 // Nobody may be paying it (this order's, open, nothing paid, within its time, no coin chosen): closed, so nothing arrives on it later.
@@ -147,8 +150,12 @@ class Orboni_LLMS_Plugin
             exit;
         }
 
+        // Part paid on the page they came back from, still open and asking what the order costs: back to it, where the rest is asked for.
+        if ($action === 'return' && self::open_page($order, $session, $id) && ($session['payment_status'] ?? '') === 'partially_paid') {
+            Orboni_LLMS_Gateway::redirect_to($session['url']);
+        }
         if (is_array($session) && self::waiting($session)) {
-            llms_add_notice(self::on_its_way(), 'notice');
+            llms_add_notice(self::told($session, $order_id), 'notice');
             wp_safe_redirect($order->get_view_link(), 303);
             exit;
         }
@@ -158,8 +165,13 @@ class Orboni_LLMS_Plugin
             exit;
         }
 
-        // Still open: the page they came from, never another.
-        if ($action === 'return' && Orboni_LLMS_Gateway::reusable($session) && $session['id'] === $id) {
+        // The page they came from, still open, asking less than the order costs now (re-priced since):
+        // never sent back to it, nor told that a payment on it enrols them.
+        $short = is_array($session) && ($session['id'] ?? '') === $id && ($session['status'] ?? '') === 'open'
+            && ($action === 'return' || $spared) && ! Orboni_LLMS_Orders::covers($order, $session);
+
+        // Still open: the page they came from, never another, whatever time it has left.
+        if ($action === 'return' && self::open_page($order, $session, $id)) {
             Orboni_LLMS_Gateway::redirect_to($session['url']);
         }
 
@@ -171,7 +183,9 @@ class Orboni_LLMS_Plugin
             exit;
         }
 
-        if ($spared) {
+        if ($short) {
+            $said = __('The payment page you left no longer matches what this order costs. If you already sent a payment to that page, please contact us: what you sent is not lost. Otherwise pay it here, with crypto or another way.', 'orboni-for-lifterlms');
+        } elseif ($spared) {
             $said = __('Your order is kept: pay it here, with crypto or another way. If you already sent the payment to the page you left, you are enrolled once it is confirmed.', 'orboni-for-lifterlms');
         } elseif ($action === 'cancel') {
             $said = __('The crypto payment was cancelled. Your order is kept: pay it here, with crypto or another way.', 'orboni-for-lifterlms');
@@ -198,6 +212,65 @@ class Orboni_LLMS_Plugin
     private static function on_its_way()
     {
         return __('Your payment is on its way. You will be enrolled as soon as the network confirms the transfer; you can close this page.', 'orboni-for-lifterlms');
+    }
+
+    /**
+     * What the student is told of a payment the order waits for, true for
+     * its kind: on its way, arrived and being recorded, held for the site's
+     * review, part of it on a page still open, money that left the chain, or
+     * paid on a page that does not ask what the order costs now.
+     *
+     * @param  array<string, mixed>|null  $session  the page just read, or null for the order's pages as last read
+     */
+    public static function told($session, $order_id)
+    {
+        $order = Orboni_LLMS_Orders::get($order_id);
+        $payment = is_array($session) ? (string) ($session['payment_status'] ?? '') : '';
+        if (! is_array($session) || ! $order) {
+            $kind = Orboni_LLMS_Orders::waits_for($order_id);
+        } elseif ($payment === 'processing') {
+            $kind = 'moving';
+        } elseif ($payment !== 'paid' && ($session['review_reason'] ?? '') === 'reversed') {
+            $kind = 'reversed';
+        } elseif ($payment === 'held') {
+            $kind = 'held';
+        } elseif (in_array($payment, ['partially_paid', 'paid'], true) && ! Orboni_LLMS_Orders::covers($order, $session)) {
+            $kind = 'short';
+        } elseif ($payment === 'partially_paid') {
+            $kind = 'part';
+        } elseif ($payment === 'paid') {
+            $kind = 'arrived';
+        } else {
+            $kind = Orboni_LLMS_Orders::waits_for($order_id);
+        }
+
+        switch ($kind) {
+            case 'arrived':
+                return __('Your payment has arrived, and your order is being completed. If it still shows Pending later, please contact us.', 'orboni-for-lifterlms');
+            case 'held':
+                return __('Your payment arrived and waits for a check by the site. You will be enrolled once it is accepted; you can close this page.', 'orboni-for-lifterlms');
+            case 'part':
+                return __('Part of your payment arrived. If the payment page is still open, send the rest there: you will be enrolled once all of it has arrived. Otherwise please contact us about this order: what you sent is not lost.', 'orboni-for-lifterlms');
+            case 'short':
+                return __('Your payment arrived, but it does not match what this order costs now. Please contact us about this order: what you sent is not lost.', 'orboni-for-lifterlms');
+            case 'reversed':
+                return __('Your payment is no longer confirmed on the network. Please contact us about this order.', 'orboni-for-lifterlms');
+        }
+
+        return self::on_its_way();
+    }
+
+    /**
+     * The page the student came back from, still open (whatever time it has
+     * left), with its address, and asking what the order costs now.
+     *
+     * @param  LLMS_Order  $order
+     * @param  mixed  $session
+     */
+    private static function open_page($order, $session, $id)
+    {
+        return is_array($session) && ($session['id'] ?? '') === $id && ($session['status'] ?? '') === 'open'
+            && is_string($session['url'] ?? null) && Orboni_LLMS_Orders::covers($order, $session);
     }
 
     /**
@@ -229,7 +302,12 @@ class Orboni_LLMS_Plugin
         }
 
         if (Orboni_LLMS_Orders::waiting($order_id)) {
-            echo '<div class="llms-notice llms-info">'.esc_html(self::on_its_way()).'</div>';
+            echo '<div class="llms-notice llms-info">'.esc_html(self::told(null, $order_id));
+            // Part of it on a page still open: checking out again goes back to that page, where the rest is asked for.
+            if (Orboni_LLMS_Orders::waits_for($order_id) === 'part' && Orboni_LLMS_Orders::rest_on_current($order_id)) {
+                echo ' <a href="'.esc_url(self::checkout_url($order)).'">'.esc_html__('Pay the rest', 'orboni-for-lifterlms').'</a>';
+            }
+            echo '</div>';
 
             return;
         }
